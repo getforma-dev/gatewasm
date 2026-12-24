@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine as _;
 use data_encoding::BASE32_NOPAD;
 use ring::hmac;
-use sqlx::postgres::PgPool;
+use sqlx::postgres::{PgConnection, PgPool};
 use tower::ServiceExt;
 
 use gatewasm_server::assets::{self as gw_assets};
@@ -25,6 +27,167 @@ fn test_database_url() -> String {
         .unwrap_or_else(|_| "postgres://gatewasm:gatewasm@localhost:5433/gatewasm_test".to_string())
 }
 
+/// Open one connection that lives outside any pool. A pool still opens it,
+/// because a pool tries again while the server has no free connection slot.
+async fn connect_to_test_database() -> Result<PgConnection, sqlx::Error> {
+    let pool = PgPool::connect_lazy(&test_database_url())?;
+    Ok(pool.acquire().await?.detach())
+}
+
+/// The comment on every schema that `TestSchema` creates. The sweep trusts it, so
+/// change it whenever the lock changes.
+const TEST_SCHEMA_COMMENT: &str =
+    "gatewasm integration test, in use while the advisory lock hashtextextended(name, 0) is held";
+
+/// One test's private PostgreSQL schema. Dropping this value drops the schema.
+struct TestSchema {
+    name: String,
+    /// Holds the schema's advisory lock. PostgreSQL frees the lock when this
+    /// session ends, also when the test run is killed.
+    owner: PgConnection,
+}
+
+impl TestSchema {
+    async fn create() -> Self {
+        static SWEPT: AtomicBool = AtomicBool::new(false);
+
+        let mut owner = connect_to_test_database()
+            .await
+            .expect("Failed to connect to test database");
+
+        // The first test of a run cleans up after earlier runs.
+        if !SWEPT.swap(true, Ordering::Relaxed) {
+            if let Err(error) = sweep_abandoned_schemas(&mut owner).await {
+                report_cleanup_problem(&format!("Failed to sweep old test schemas: {error}"));
+            }
+        }
+
+        let name = format!("test_{}", uuid::Uuid::new_v4().simple());
+        // One message is one transaction: when others can see the schema, its
+        // lock is already held and its comment is there.
+        sqlx::raw_sql(&format!(
+            "SELECT pg_advisory_lock(hashtextextended('{name}', 0));
+             CREATE SCHEMA \"{name}\";
+             COMMENT ON SCHEMA \"{name}\" IS '{TEST_SCHEMA_COMMENT}'"
+        ))
+        .execute(&mut owner)
+        .await
+        .expect("Failed to create test schema");
+
+        Self { name, owner }
+    }
+
+    /// Open the test's pool. Every connection in it uses this schema.
+    ///
+    /// The `after_connect` hook owns the schema from here on, so the schema goes
+    /// when the pool goes: once the test and every task it spawned have let go of
+    /// it, on a panic too. The pool closes its connections before it drops the
+    /// hook. That ends a transaction the test left open, so the DROP gets its locks.
+    async fn into_pool(self) -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .after_connect(move |conn, _meta| {
+                let schema = self.name.clone();
+                Box::pin(async move {
+                    use sqlx::Executor;
+                    conn.execute(format!("SET search_path TO \"{}\"", schema).as_str())
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&test_database_url())
+            .await
+            .expect("Failed to connect to test database")
+    }
+}
+
+impl Drop for TestSchema {
+    fn drop(&mut self) {
+        // This can run inside the test's own runtime, which cannot block on a
+        // future, so the DROP gets a thread and a runtime of its own.
+        let outcome = std::thread::scope(|scope| {
+            let connect_and_drop = || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        let mut conn = connect_to_test_database().await?;
+                        drop_schema(&mut conn, &self.name).await
+                    })
+            };
+            scope.spawn(connect_and_drop).join()
+        });
+        // No panic here: while a failed test unwinds, it would abort the whole run.
+        if !matches!(outcome, Ok(Ok(()))) {
+            report_cleanup_problem(&format!(
+                "Failed to drop test schema {}: {outcome:?}",
+                self.name
+            ));
+        }
+    }
+}
+
+/// Drop the schemas that killed test runs left behind.
+///
+/// This cannot take the schema of a running test. A test holds an advisory lock
+/// on its schema's name from before the schema is visible until after it is
+/// dropped, and PostgreSQL frees that lock only when the test's session ends. So
+/// whoever gets the lock knows that the test is gone. A schema without our
+/// comment comes from a checkout that takes no lock: there a free lock proves
+/// nothing, so it stays.
+async fn sweep_abandoned_schemas(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let schemas: Vec<String> = sqlx::query_scalar(
+        "SELECT nspname::text FROM pg_namespace
+         WHERE nspname ~ '^test_[0-9a-f]{32}$'
+           AND obj_description(oid, 'pg_namespace') = $1
+           AND pg_has_role(nspowner, 'USAGE')",
+    )
+    .bind(TEST_SCHEMA_COMMENT)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    for schema in schemas {
+        // `conn` keeps the lock until it closes. That does no harm: the name is
+        // never used again.
+        let abandoned: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+                .bind(&schema)
+                .fetch_one(&mut *conn)
+                .await?;
+        if abandoned {
+            if let Err(error) = drop_schema(conn, &schema).await {
+                report_cleanup_problem(&format!("Failed to sweep test schema {schema}: {error}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drop one test schema. Across all test runs, one DROP runs at a time.
+///
+/// A DROP takes about 750 locks, and 24 at once ran a default server out of
+/// memory for locks. The queue and the DROP are one message to the server, so a
+/// process that is stopped halfway cannot hold up the others. When its turn has
+/// come, a DROP gives up after 10 seconds, so that an open `psql` transaction in
+/// the schema cannot hang the test run.
+async fn drop_schema(conn: &mut PgConnection, schema: &str) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(&format!(
+        "SELECT pg_advisory_xact_lock(hashtextextended('gatewasm test schema drop', 0));
+         SET LOCAL lock_timeout = '10s';
+         DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+    ))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Report a clean-up problem without failing the test. This writes to stderr
+/// itself because the harness hides `eprintln!` output when a test passes.
+fn report_cleanup_problem(problem: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{problem}");
+}
+
 /// Create a test app with a unique schema per test to avoid conflicts.
 /// Each test gets its own PostgreSQL schema for isolation.
 async fn test_app() -> axum::Router {
@@ -35,35 +198,7 @@ async fn test_app() -> axum::Router {
 async fn test_app_with_compliance(compliance: ComplianceConfig) -> (axum::Router, PgPool) {
     let database_url = test_database_url();
 
-    let schema = format!("test_{}", uuid::Uuid::new_v4().to_string().replace('-', ""));
-
-    let setup_pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .expect("Failed to connect to test database");
-
-    sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS \"{}\"", schema))
-        .execute(&setup_pool)
-        .await
-        .expect("Failed to create test schema");
-    setup_pool.close().await;
-
-    let schema_for_hook = schema.clone();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
-        .after_connect(move |conn, _meta| {
-            let schema = schema_for_hook.clone();
-            Box::pin(async move {
-                use sqlx::Executor;
-                conn.execute(format!("SET search_path TO \"{}\"", schema).as_str())
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&database_url)
-        .await
-        .expect("Failed to connect to test database");
+    let pool = TestSchema::create().await.into_pool().await;
 
     db::run_migrations_on_pool(&pool)
         .await
@@ -143,38 +278,7 @@ async fn test_app_with_keys(keys: Option<KeyPair>) -> (axum::Router, PgPool) {
 async fn test_state_with_keys(keys: Option<KeyPair>) -> (AppState, PgPool) {
     let database_url = test_database_url();
 
-    // Create a unique schema name for this test to avoid conflicts
-    let schema = format!("test_{}", uuid::Uuid::new_v4().to_string().replace('-', ""));
-
-    // First, create the schema using a one-off connection
-    let setup_pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .expect("Failed to connect to test database");
-
-    sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS \"{}\"", schema))
-        .execute(&setup_pool)
-        .await
-        .expect("Failed to create test schema");
-    setup_pool.close().await;
-
-    // Now create the main pool with after_connect that sets search_path on every connection
-    let schema_for_hook = schema.clone();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
-        .after_connect(move |conn, _meta| {
-            let schema = schema_for_hook.clone();
-            Box::pin(async move {
-                use sqlx::Executor;
-                conn.execute(format!("SET search_path TO \"{}\"", schema).as_str())
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&database_url)
-        .await
-        .expect("Failed to connect to test database");
+    let pool = TestSchema::create().await.into_pool().await;
 
     // Run migrations in the isolated schema
     db::run_migrations_on_pool(&pool)
@@ -13528,3 +13632,6 @@ mod hosted_signup;
 
 #[path = "cases/mail_verification.rs"]
 mod mail_verification;
+
+#[path = "cases/schema_cleanup.rs"]
+mod schema_cleanup;

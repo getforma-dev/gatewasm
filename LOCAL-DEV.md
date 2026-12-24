@@ -241,7 +241,7 @@ cargo test -p gatewasm-server --test integration refresh_token_from_cookie
 cargo test -p gatewasm-server -- --nocapture
 ```
 
-Tests use the `db-test` database on port 5433. Each test creates an isolated Postgres schema, so tests never interfere with each other.
+Tests use the `db-test` database on port 5433. Each test creates an isolated Postgres schema, so tests never interfere with each other. The schema is dropped when the test ends, also when the test fails. If a run is killed, the next run drops the schemas it left behind.
 
 ### Test database URL
 
